@@ -67,7 +67,9 @@ class InstagramProfile:
     following_count: str = ""
     posts_count: str = ""
     email: str = ""
-    external_url: str = ""
+    phone: str = ""
+    website: str = ""
+    external_url: str = ""  # legacy alias retained for compatibility
     is_verified: bool = False
     is_private: bool = False
     source_urls: list[str] = field(default_factory=list)
@@ -111,6 +113,10 @@ def _dedup_preserve(urls: Iterable[str]) -> list[str]:
     return out
 
 
+# Module-level default — overridden from the UI via run_search(..., max_pages=).
+DEFAULT_MAX_PAGES = 5
+
+
 def _ddg_extract_urls(html: str) -> list[str]:
     soup = BeautifulSoup(html, "html.parser")
     out: list[str] = []
@@ -130,7 +136,9 @@ def _ddg_extract_urls(html: str) -> list[str]:
     return out
 
 
-def duckduckgo_search_urls(query: str, num: int = 30) -> list[str]:
+def duckduckgo_search_urls(
+    query: str, num: int = 30, max_pages: int = DEFAULT_MAX_PAGES
+) -> list[str]:
     """
     Scrape DuckDuckGo's HTML endpoint with pagination.
     DDG returns ~30 results per page; offset bumps by 30 (`s` param).
@@ -138,9 +146,8 @@ def duckduckgo_search_urls(query: str, num: int = 30) -> list[str]:
     collected: list[str] = []
     offset = 0
     page = 0
-    max_pages = 6  # safety cap — 6 * ~30 = ~180 results max
 
-    while len(collected) < num and page < max_pages:
+    while page < max_pages:
         data = {"q": query}
         if offset > 0:
             data["s"] = str(offset)
@@ -157,13 +164,16 @@ def duckduckgo_search_urls(query: str, num: int = 30) -> list[str]:
         resp.raise_for_status()
         page_urls = _ddg_extract_urls(resp.text)
         if not page_urls:
-            break
+            break  # end of index
+        before = len(_dedup_preserve(collected))
         collected.extend(page_urls)
+        if len(_dedup_preserve(collected)) == before:
+            break  # page returned only duplicates → exhausted
         offset += len(page_urls)
         page += 1
         time.sleep(random.uniform(1.5, 3.0))
 
-    return _dedup_preserve(collected)[:num]
+    return _dedup_preserve(collected)
 
 
 _ATTACHED_DRIVER = None
@@ -200,8 +210,49 @@ def _get_attached_driver(debug_address: str = "127.0.0.1:9222"):
     return _ATTACHED_DRIVER
 
 
+def _notify_captcha() -> None:
+    """Audible beep + Windows toast when a CAPTCHA needs the user's attention."""
+    # 1) Audible beep — repeated rising tones so it's hard to miss.
+    try:
+        import winsound
+        for freq in (880, 1100, 1320):
+            winsound.Beep(freq, 250)
+    except Exception:
+        # winsound is Windows-only; fall back silently elsewhere.
+        try:
+            print("\a", end="", flush=True)
+        except Exception:
+            pass
+
+    # 2) Windows toast via PowerShell (no extra dependency).
+    try:
+        import subprocess
+        ps_cmd = (
+            "[Windows.UI.Notifications.ToastNotificationManager, "
+            "Windows.UI.Notifications, ContentType = WindowsRuntime] | Out-Null; "
+            "$xml = New-Object Windows.Data.Xml.Dom.XmlDocument; "
+            "$xml.LoadXml('<toast><visual><binding template=\"ToastText02\">"
+            "<text id=\"1\">InstaScraper</text>"
+            "<text id=\"2\">CAPTCHA — please solve it in the Chrome window.</text>"
+            "</binding></visual></toast>'); "
+            "$toast = [Windows.UI.Notifications.ToastNotification]::new($xml); "
+            "[Windows.UI.Notifications.ToastNotificationManager]::"
+            "CreateToastNotifier('InstaScraper').Show($toast);"
+        )
+        subprocess.Popen(
+            ["powershell", "-NoProfile", "-WindowStyle", "Hidden", "-Command", ps_cmd],
+            creationflags=0x08000000,  # CREATE_NO_WINDOW
+        )
+    except Exception:
+        pass
+
+
 def attached_chrome_search_urls(
-    query: str, num: int = 30, debug_address: str = "127.0.0.1:9222"
+    query: str,
+    num: int = 30,
+    debug_address: str = "127.0.0.1:9222",
+    max_pages: int = DEFAULT_MAX_PAGES,
+    captcha_cb=None,
 ) -> list[str]:
     """Drive the user's already-open, already-logged-in Chrome (paginated)."""
     from urllib.parse import quote_plus
@@ -212,11 +263,8 @@ def attached_chrome_search_urls(
     collected: list[str] = []
     per_page = 10
     start = 0
-    max_pages = 10
 
-    for _ in range(max_pages):
-        if len(collected) >= num:
-            break
+    for page_idx in range(max_pages):
         url = (
             f"https://www.google.com/search?q={quote_plus(query)}"
             f"&num={per_page}&start={start}&hl=en"
@@ -229,13 +277,33 @@ def attached_chrome_search_urls(
 
         # CAPTCHA wall: wait up to 3 minutes for manual solve, then retry.
         if "/sorry/" in current or "unusual traffic" in page_html.lower():
+            # Bring Chrome to the foreground so the user sees the CAPTCHA.
+            try:
+                driver.switch_to.window(driver.current_window_handle)
+                driver.execute_script("window.focus();")
+            except Exception:
+                pass
+            # Audible + toast notification.
+            _notify_captcha()
+            # Caller-supplied callback (e.g. Streamlit toast/banner).
+            if captcha_cb:
+                try:
+                    captcha_cb()
+                except Exception:
+                    pass
+
             deadline = time.time() + 180
+            last_beep = time.time()
             while time.time() < deadline:
                 time.sleep(2)
                 current = driver.current_url or ""
                 if "/sorry/" not in current:
                     page_html = driver.page_source or ""
                     break
+                # Re-beep every 30s so the user notices if they walked away.
+                if time.time() - last_beep > 30:
+                    _notify_captcha()
+                    last_beep = time.time()
             else:
                 raise SearchBlocked(
                     "CAPTCHA not solved within 3 minutes. Solve it in the "
@@ -260,7 +328,7 @@ def attached_chrome_search_urls(
             break  # nothing new on this page
         start += per_page
 
-    return _dedup_preserve(collected)[:num]
+    return _dedup_preserve(collected)
 
 
 def run_search(
@@ -268,12 +336,17 @@ def run_search(
     query: str,
     num: int,
     api_key: str = "",
+    max_pages: int = DEFAULT_MAX_PAGES,
+    captcha_cb=None,
 ) -> list[str]:
     if backend == "DuckDuckGo":
-        return duckduckgo_search_urls(query, num)
+        return duckduckgo_search_urls(query, num, max_pages=max_pages)
     if backend == "Google (my Chrome)":
         return attached_chrome_search_urls(
-            query, num, debug_address=api_key or "127.0.0.1:9222"
+            query, num,
+            debug_address=api_key or "127.0.0.1:9222",
+            max_pages=max_pages,
+            captcha_cb=captcha_cb,
         )
     raise ValueError(f"Unknown backend: {backend}")
 
@@ -590,6 +663,57 @@ def extract_follower_count(og_description: str) -> str:
 
 EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
 
+# Phone: tolerates +country, parens, spaces, dots, dashes. 7-15 digits total.
+PHONE_RE = re.compile(
+    r"(?:(?<!\d)(?:\+?\d{1,3}[\s.\-]?)?"
+    r"(?:\(\d{1,4}\)[\s.\-]?|\d{1,4}[\s.\-]?)"
+    r"\d{1,4}[\s.\-]?\d{2,4}[\s.\-]?\d{2,4})(?!\d)"
+)
+
+# URL in bio: catches http(s)://... and bare domains like example.com / linktr.ee/x
+URL_RE = re.compile(
+    r"\b((?:https?://|www\.)[^\s,;]+|"
+    r"(?:[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?\.)+"
+    r"(?:com|net|org|io|co|app|me|link|bio|store|shop|live|tv|tech|design|"
+    r"agency|studio|club|ai|so|xyz|info|biz|us|uk|ca|au|de|fr|ee|ly|gg|to|"
+    r"page|site|online|space|fit|fitness|coach|salon|studio|art|photography)"
+    r"(?:/[^\s,;]*)?)",
+    re.IGNORECASE,
+)
+
+
+def extract_contact_info(text: str) -> tuple[str, str, str]:
+    """Return (email, phone, website) extracted from a bio / free-text blob."""
+    if not text:
+        return "", "", ""
+
+    email = ""
+    m = EMAIL_RE.search(text)
+    if m:
+        email = m.group(0)
+
+    phone = ""
+    for m in PHONE_RE.finditer(text):
+        candidate = m.group(0).strip()
+        # Require at least 7 digits so we don't catch "100K" / dates / years.
+        digits = sum(ch.isdigit() for ch in candidate)
+        if 7 <= digits <= 15:
+            phone = candidate
+            break
+
+    website = ""
+    for m in URL_RE.finditer(text):
+        candidate = m.group(0).rstrip(".,;:)]")
+        # Skip the email's own domain.
+        if email and email.split("@", 1)[1].lower() in candidate.lower():
+            continue
+        # Keep the URL exactly as it appeared in the bio (linktr.ee/x stays
+        # as linktr.ee/x; https://example.com stays as https://example.com).
+        website = candidate
+        break
+
+    return email, phone, website
+
 
 # (Chrome-based deep enrichment removed)
 
@@ -625,30 +749,54 @@ def fetch_profile_meta(username: str) -> tuple[str, str, str]:
 # -------------------- Orchestration --------------------
 
 def collect_profiles(
-    query: str | list[str],
+    queries: list[dict],
     num_results: int,
     enrich: bool,
     backend: str = "DuckDuckGo",
     api_key: str = "",
     search_delay: tuple[float, float] = (MIN_DELAY, MAX_DELAY),
+    max_pages: int = DEFAULT_MAX_PAGES,
     progress_cb=None,
+    captcha_cb=None,
 ) -> list[InstagramProfile]:
-    """Run the full pipeline for one query or a list of queries (deduped)."""
-    queries = [query] if isinstance(query, str) else list(query)
+    """
+    Run the full pipeline.
+
+    `queries` is a list of dicts:
+        {"query": str, "country": str, "state": str, "city": str}
+    Each profile inherits the (country, state, city) of the query that
+    found it — so we trust what the user searched for instead of guessing
+    from the bio.
+    """
     lo, hi = search_delay
 
-    raw_urls: list[str] = []
+    # Map each URL to the geography of the FIRST query that found it.
+    url_origin: dict[str, dict[str, str]] = {}
+    ordered_urls: list[str] = []
+
     for idx, q in enumerate(queries):
+        q_str = q["query"]
         try:
-            raw_urls.extend(run_search(backend, q, num_results, api_key=api_key))
+            page_urls = run_search(
+                backend, q_str, num_results,
+                api_key=api_key,
+                max_pages=max_pages,
+                captcha_cb=captcha_cb,
+            )
         except SearchBlocked:
             raise
+        for u in page_urls:
+            if u not in url_origin:
+                url_origin[u] = {
+                    "country": q.get("country", ""),
+                    "state": q.get("state", ""),
+                    "city": q.get("city", ""),
+                }
+                ordered_urls.append(u)
         if idx < len(queries) - 1:
             time.sleep(random.uniform(lo, hi))
 
-    ig_urls = _dedup_preserve(
-        u for u in raw_urls if "instagram.com" in urlparse(u).netloc
-    )
+    ig_urls = [u for u in ordered_urls if "instagram.com" in urlparse(u).netloc]
 
     profiles: dict[str, InstagramProfile] = {}
 
@@ -677,10 +825,14 @@ def collect_profiles(
             profiles[username].source_urls.append(url)
             continue
 
+        origin = url_origin.get(url, {})
         profile = InstagramProfile(
             username=username,
             profile_url=profile_url,
             source_urls=[url],
+            country=origin.get("country", ""),
+            state=origin.get("state", ""),
+            city=origin.get("city", ""),
         )
 
         if enrich:
@@ -691,15 +843,31 @@ def collect_profiles(
             profile.error = err
             _polite_sleep()
 
-        classification_text = f"{profile.full_name} {profile.bio}"
-        profile.niches = classify_niches(classification_text)
-        profile.country, profile.state, profile.city = parse_location(
-            classification_text
-        )
+        # Contact extraction from bio + full name.
+        contact_text = f"{profile.full_name} {profile.bio}"
+        email, phone, website = extract_contact_info(contact_text)
+        profile.email = email
+        profile.phone = phone
+        profile.website = website
+        if not profile.external_url and website:
+            profile.external_url = website  # back-compat
+
+        # Niche classification still uses bio text.
+        profile.niches = classify_niches(contact_text)
+
+        # Geography fallback: if the query didn't have one (rare), parse bio.
+        if not profile.country:
+            c, s, ct = parse_location(contact_text)
+            profile.country, profile.state, profile.city = c, s, ct
+        if not profile.country:
+            profile.country = "Unknown"
+        if not profile.state:
+            profile.state = "Unknown"
+        if not profile.city:
+            profile.city = "Unknown"
 
         profiles[username] = profile
 
-    # Dedup is implicit (dict keyed by username); return unique profiles.
     return list(profiles.values())
 
 
@@ -714,7 +882,8 @@ def _profile_row(p: InstagramProfile) -> dict:
         "Following": p.following_count,
         "Posts": p.posts_count,
         "Email": p.email,
-        "Website": p.external_url,
+        "Phone": p.phone,
+        "Website": p.website or p.external_url,
         "Verified": "✓" if p.is_verified else "",
         "Private": "🔒" if p.is_private else "",
         "Niches": ", ".join(p.niches),
@@ -756,16 +925,39 @@ def render_results(profiles: Iterable[InstagramProfile]) -> None:
         )
         return
 
-    # ---- Niche filter only (geo was selected at query time) ----
+    # ---- Filters (niche + website presence) ----
     st.markdown("### Filter results")
-    all_niches = sorted({n for p in unique for n in p.niches})
-    selected_niches = st.multiselect(
-        "Niches", options=all_niches, default=all_niches
-    )
+    fcol1, fcol2 = st.columns([2, 1])
+    with fcol1:
+        all_niches = sorted({n for p in unique for n in p.niches})
+        selected_niches = st.multiselect(
+            "Niches", options=all_niches, default=all_niches
+        )
+    with fcol2:
+        website_filter = st.selectbox(
+            "Website in bio",
+            options=[
+                "All profiles",
+                "Only WITHOUT website (web-design leads)",
+                "Only WITH website",
+            ],
+            index=0,
+            help=(
+                "Pick 'Only WITHOUT website' to surface businesses that "
+                "haven't put a site link in their bio — prime targets if "
+                "you're pitching web design."
+            ),
+        )
+
     filtered = [
         p for p in unique
         if any(n in selected_niches for n in p.niches)
     ]
+    if website_filter == "Only WITHOUT website (web-design leads)":
+        filtered = [p for p in filtered if not (p.website or p.external_url)]
+    elif website_filter == "Only WITH website":
+        filtered = [p for p in filtered if (p.website or p.external_url)]
+
     st.markdown(f"**Showing {len(filtered)} of {len(unique)} profiles**")
 
     # ---- Table view ----
@@ -890,14 +1082,33 @@ def main() -> None:
                 '--remote-debugging-port=9222 '
                 '--user-data-dir="$HOME\\chrome-scrape-profile"`'
             )
-        num_results = st.slider(
-            "Results to request (paginated)",
-            10, 200, 50, 10,
+        scrape_all = st.checkbox(
+            "Auto — scrape all available pages",
+            value=False,
             help=(
-                "Higher = more pages fetched per query. "
-                "Chrome paginates 10 per page; DDG paginates ~30/page."
+                "Paginate until the search engine returns no new results "
+                "(safety cap: 30 pages). Note: Google's product itself "
+                "usually exhausts at 10 pages for niche queries — you "
+                "won't actually get 80+ pages of results."
             ),
         )
+        if scrape_all:
+            max_pages = 30
+            st.caption("⚠️ Auto mode: will paginate until exhaustion or 30 pages.")
+        else:
+            max_pages = st.slider(
+                "Pages to fetch per query",
+                min_value=1,
+                max_value=30,
+                value=5,
+                help=(
+                    "Each page ≈ 10 results on Google/Chrome, ~30 on DDG. "
+                    "Higher = more profiles, slower, higher CAPTCHA risk. "
+                    "Note: Google itself usually exhausts at ~10 pages for "
+                    "niche queries, so values above 10 may not yield more."
+                ),
+            )
+        num_results = max_pages * 30  # soft cap; pages drive the actual fetch
         is_google = backend.startswith("Google")
         default_delay = (8, 20) if is_google else (2, 5)
         search_delay = st.slider(
@@ -1005,15 +1216,16 @@ def main() -> None:
                     return abbr
         return name
 
-    queries: list[str] = []
-    state_tokens = [_state_token(s) for s in selected_states] or [""]
+    query_tasks: list[dict] = []
+    state_pairs = [(s, _state_token(s)) for s in selected_states] or [("", "")]
     cities = selected_cities or [""]
     niches = [n.lower() for n in selected_niches] or [""]
 
+    seen_queries: set[str] = set()
     for niche in niches:
         for city in cities:
-            for state in state_tokens:
-                location = ", ".join(x for x in [city, state] if x)
+            for state_full, state_tok in state_pairs:
+                location = ", ".join(x for x in [city, state_tok] if x)
                 if not location and country != "United States":
                     location = country
                 parts = ["site:instagram.com"]
@@ -1021,13 +1233,22 @@ def main() -> None:
                     parts.append(niche)
                 if location:
                     parts.append(f"in {location}")
-                queries.append(" ".join(parts))
+                q_str = " ".join(parts)
+                if q_str in seen_queries:
+                    continue
+                seen_queries.add(q_str)
+                query_tasks.append({
+                    "query": q_str,
+                    "country": country,
+                    "state": state_full or "Unknown",
+                    "city": city or "Unknown",
+                })
 
-    queries = _dedup_preserve(queries)
+    queries = query_tasks  # alias kept for backwards-compatible UI text
 
     with st.expander(f"Preview {len(queries)} generated query/queries"):
         for q in queries:
-            st.code(q, language="text")
+            st.code(q["query"], language="text")
 
     col_run, col_clear = st.columns([1, 1])
     run = col_run.button(
@@ -1053,15 +1274,27 @@ def main() -> None:
             progress.progress(min(frac, 1.0), text=f"Processing {idx}/{total}")
             status.caption(f"→ {url}")
 
+        def captcha_alert() -> None:
+            try:
+                st.toast(
+                    "🛑 CAPTCHA detected — solve it in the Chrome window. "
+                    "Search resumes automatically.",
+                    icon="🛑",
+                )
+            except Exception:
+                pass
+
         try:
             profiles = collect_profiles(
-                query=queries,
+                queries=queries,
                 num_results=num_results,
                 enrich=enrich,
                 backend=backend,
                 api_key=api_key,
                 search_delay=(float(search_delay[0]), float(search_delay[1])),
+                max_pages=max_pages,
                 progress_cb=cb,
+                captcha_cb=captcha_alert,
             )
             st.session_state["profiles"] = profiles
         except SearchBlocked as exc:
